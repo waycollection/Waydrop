@@ -1,0 +1,20 @@
+[package]
+name = "waydrop-phone"
+description = "Waydrop on Android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# Waykit for Android isn't in waykit yet.
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+futures = "0.3"
+log = "0.4"
+waydrop-service = { path = "../service" }
+waykit = { path = "../../../waykit-phone/waykit-copy", default-features = false }
+gpui = { path = "../../../waykit-phone/waykit-copy/engine/crates/gpui", package = "gpui-ce" }
+waykit-android = { path = "../../../waykit-phone/android" }

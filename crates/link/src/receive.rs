@@ -153,7 +153,8 @@ fn take(
     use io::{Seek, Write};
     let path = unfinished_path(folder, offer, from);
     let mut file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
-    if file.try_lock().is_err() {
+    // Some folders on phones can't be locked in: only a lock someone holds counts.
+    if let Err(fs::TryLockError::WouldBlock) = file.try_lock() {
         return Err(Error::Refused(format!("{} is already on its way", safe_name(&offer.name))));
     }
     file.set_len(start)?;

@@ -22,6 +22,8 @@ pub enum Given {
     Files { files: Vec<Source>, shared: bool },
     Text(String),
     CouldNot(String),
+    /// The person wants to go back a page.
+    Back,
 }
 
 type Line = (UnboundedSender<Given>, Mutex<Option<UnboundedReceiver<Given>>>);
@@ -74,6 +76,11 @@ extern "system" fn Java_io_github_waycollection_waydrop_Main_couldNot(mut env: J
     }
 }
 
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_github_waycollection_waydrop_Main_back(_: JNIEnv, _: JClass) {
+    give(Given::Back);
+}
+
 /// The phone, for this app.
 #[derive(Clone)]
 pub struct Phone(pub AndroidApp);
@@ -96,6 +103,15 @@ impl Phone {
 
     pub fn pick_files(&self) {
         self.tell("pickFiles");
+    }
+
+    /// Goes to the background, where it still receives for as long as Android lets it.
+    pub fn leave(&self) {
+        self.tell("leave");
+    }
+
+    pub fn is_still(&self) -> bool {
+        java::call(&self.0, "isStill", |env, activity| env.call_method(activity, "isStill", "()Z", &[])?.z()).unwrap_or(false)
     }
 
     pub fn name(&self) -> String {

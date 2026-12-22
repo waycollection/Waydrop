@@ -3,11 +3,13 @@
 
 mod android;
 mod icons;
+mod turn;
 
 use android::{Given, Phone};
 use futures::StreamExt;
 use gpui::{ClipboardItem, SharedString, svg};
 use std::{path::PathBuf, rc::Rc, time::Duration};
+use turn::{Turn, Way};
 use waydrop_service::{Device, Event, Id, Key, Kind, Question, Service, Source};
 use waykit::{ActiveTheme as _, App, ClickEvent, Context, Div, FontWeight, IntoElement, Render, Rgba, Stateful, Theme, Window, WindowOptions, div, prelude::*, px, relative};
 use waykit_android::{AndroidApp, AndroidPlatform, keep_awake};
@@ -97,7 +99,34 @@ enum Then {
     Copy(String),
 }
 
+/// What's on the screen, with what it shows: a page that's leaving still has to be drawn when what
+/// it was about is gone.
+#[derive(Clone, PartialEq)]
+enum Page {
+    Home,
+    Connect,
+    Waiting(SharedString),
+    Number { name: SharedString, number: SharedString },
+    Choose(SharedString),
+}
+
+impl Page {
+    fn depth(&self) -> u8 {
+        match self {
+            Page::Home => 0,
+            Page::Connect => 1,
+            Page::Waiting(_) => 2,
+            Page::Number { .. } => 3,
+            Page::Choose(_) => 4,
+        }
+    }
+}
+
 struct Waydrop {
+    page: Page,
+    turn: Option<Turn<Page>>,
+    /// The person asked Android for no animations.
+    is_still: bool,
     phone: Phone,
     service: Service,
     paired: Vec<Device>,
@@ -146,6 +175,9 @@ impl Waydrop {
         .detach();
         let paired = service.paired();
         Self {
+            page: if paired.is_empty() { Page::Connect } else { Page::Home },
+            turn: None,
+            is_still: phone.is_still(),
             target: paired.last().map(|device| device.key),
             phone,
             service,
@@ -260,6 +292,7 @@ impl Waydrop {
             }
             Given::Text(text) => self.parcel = Some(Parcel::Text(text)),
             Given::CouldNot(what) => self.say(what, cx),
+            Given::Back => self.back(cx),
         }
         cx.notify();
     }
@@ -282,6 +315,54 @@ impl Waydrop {
         cx.notify();
     }
 
+    /// The page that what's going on asks for.
+    fn wanted(&self) -> Page {
+        if let Some(question) = &self.question {
+            return Page::Number { name: question.name.clone().into(), number: question.number.clone().into() };
+        }
+        if let Some(name) = &self.waits_for {
+            return Page::Waiting(name.clone());
+        }
+        match &self.parcel {
+            _ if self.paired.is_empty() || self.connecting => Page::Connect,
+            Some(parcel) => Page::Choose(parcel.label().0),
+            None => Page::Home,
+        }
+    }
+
+    /// Starts going to the page that's wanted now, if that's another.
+    fn turn(&mut self) {
+        if self.turn.as_ref().is_some_and(|turn| turn.done() == 1.) {
+            self.turn = None;
+        }
+        let wanted = self.wanted();
+        if wanted == self.page {
+            return;
+        }
+        let from = std::mem::replace(&mut self.page, wanted);
+        if self.is_still {
+            return;
+        }
+        let way = if self.page.depth() > from.depth() { Way::In } else { Way::Out };
+        // Turned around halfway, it goes back from where it is.
+        let start = self.turn.take().filter(|turn| turn.from == self.page).map_or(0., |turn| 1. - turn.done());
+        self.turn = Some(Turn::new(from, way, start));
+    }
+
+    /// Android's own way back: a swipe from the edge, or its button.
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            self.answer(false, cx);
+        } else if self.parcel.take().is_none() {
+            if self.connecting && !self.paired.is_empty() {
+                self.connecting = false;
+            } else {
+                self.phone.leave();
+            }
+        }
+        cx.notify();
+    }
+
     fn answer(&mut self, accept: bool, cx: &mut Context<Self>) {
         if let Some(question) = self.question.take() {
             if accept {
@@ -294,6 +375,13 @@ impl Waydrop {
 }
 
 // The screens.
+
+/// How a device's row stands out from what it's on.
+enum Look {
+    Prominent,
+    OnPage,
+    OnSheet,
+}
 
 fn icon(data: &'static [u8], size: f32, color: Rgba) -> impl IntoElement {
     svg().data(data).size(px(size)).text_color(color)
@@ -322,11 +410,11 @@ fn wide(id: &'static str, text: &'static str, prominent: bool, theme: &Theme, pr
 }
 
 impl Waydrop {
-    fn device_row(&self, at: usize, device: &Device, about: &'static str, prominent: bool, theme: &Theme, press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
-        let (background, pressed, color, second, behind) = if prominent {
-            (theme.accent, theme.accent_active, theme.on_accent, theme.on_accent, theme.accent_hover)
-        } else {
-            (theme.raised, theme.control, theme.label, theme.secondary_label, theme.control_hover)
+    fn device_row(&self, at: usize, device: &Device, about: &'static str, look: Look, theme: &Theme, press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+        let (background, pressed, color, second, behind) = match look {
+            Look::Prominent => (theme.accent, theme.accent_active, theme.on_accent, theme.on_accent, theme.accent_hover),
+            Look::OnPage => (theme.raised, theme.control, theme.label, theme.secondary_label, theme.control_hover),
+            Look::OnSheet => (theme.control, theme.control_active, theme.label, theme.secondary_label, theme.control_active),
         };
         div()
             .id(("device", at))
@@ -351,12 +439,12 @@ impl Waydrop {
     }
 
     /// Both screens show a number.
-    fn number(&self, question: &Question, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    fn number(&self, name: &SharedString, number: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> Div {
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(div().px(px(4.)).text_size(px(28.)).line_height(px(36.)).font_weight(FontWeight::BOLD).child(format!("Connect to {}", question.name)))
+            .child(div().px(px(4.)).text_size(px(28.)).line_height(px(36.)).font_weight(FontWeight::BOLD).child(format!("Connect to {name}")))
             .child(div().px(px(4.)).pt(px(8.)).text_color(theme.secondary_label).child("You only do this once."))
             .child(
                 div()
@@ -366,8 +454,8 @@ impl Waydrop {
                     .items_center()
                     .justify_center()
                     .gap(px(12.))
-                    .child(div().text_size(px(62.)).line_height(px(72.)).font_weight(FontWeight::SEMIBOLD).child(question.number.clone()))
-                    .child(div().max_w(px(280.)).text_center().text_color(theme.secondary_label).child(format!("Does {} show the same number? Accept on both.", question.name))),
+                    .child(div().text_size(px(62.)).line_height(px(72.)).font_weight(FontWeight::SEMIBOLD).child(number.clone()))
+                    .child(div().max_w(px(280.)).text_center().text_color(theme.secondary_label).child(format!("Does {name} show the same number? Accept on both."))),
             )
             .child(
                 div()
@@ -404,7 +492,7 @@ impl Waydrop {
             .child(div().px(px(4.)).pb(px(8.)).text_color(theme.secondary_label).child("Open Waydrop on your computer, on the same Wi-Fi."))
             .children(others.into_iter().enumerate().map(|(at, device)| {
                 let (key, name) = (device.key, SharedString::from(device.name.clone()));
-                self.device_row(at, &device, "Tap to connect", false, theme, cx.listener(move |this, _, _, cx| {
+                self.device_row(at, &device, "Tap to connect", Look::OnPage, theme, cx.listener(move |this, _, _, cx| {
                     this.waits_for = Some(name.clone());
                     this.service.pair(key);
                     cx.notify();
@@ -420,19 +508,34 @@ impl Waydrop {
             })
     }
 
-    /// Something from another app: to whom does it go?
-    fn choose(&self, parcel: &Parcel, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    /// How tall the sheet is: known before it's drawn, as it starts below the screen.
+    fn sheet_height(&self) -> f32 {
+        22. + 34. + 12. + self.paired.len() as f32 * (76. + 12.) + 54. + 34.
+    }
+
+    /// Something from another app: to whom does it go? A sheet over the page.
+    fn choose(&self, label: &SharedString, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
-            .size_full()
+            .id("sheet")
+            .absolute()
+            .left_0()
+            .right_0()
+            .h(px(self.sheet_height()))
+            .px(px(16.))
+            .pt(px(22.))
+            .rounded_t(px(36.))
+            .rounded_smoothing(1.)
+            .bg(theme.raised)
+            .occlude()
             .flex()
             .flex_col()
-            .justify_end()
             .gap(px(12.))
-            .child(div().px(px(4.)).pb(px(6.)).text_size(px(26.)).line_height(px(34.)).font_weight(FontWeight::BOLD).child(format!("Send {} to", parcel.label().0)))
+            .child(div().px(px(4.)).h(px(34.)).text_size(px(24.)).line_height(px(34.)).font_weight(FontWeight::BOLD).truncate().child(format!("Send {label} to")))
             .children(self.paired.iter().enumerate().map(|(at, device)| {
                 let to = device.clone();
                 let about = if self.service.is_near(&device.key) { "Ready, on the same Wi-Fi" } else { "Not found yet" };
-                self.device_row(at, device, about, Some(device.key) == self.target().map(|target| target.key), theme, cx.listener(move |this, _, _, cx| {
+                let look = if Some(device.key) == self.target().map(|target| target.key) { Look::Prominent } else { Look::OnSheet };
+                self.device_row(at, device, about, look, theme, cx.listener(move |this, _, _, cx| {
                     if let Some(parcel) = this.parcel.take() {
                         this.target = Some(to.key);
                         this.send(parcel, to.clone());
@@ -595,29 +698,70 @@ fn size(bytes: u64) -> String {
     }
 }
 
-impl Render for Waydrop {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let target = self.target().cloned();
-        let screen = match (&self.question, &self.waits_for, &self.parcel, target) {
-            (Some(question), ..) => self.number(question, &theme, cx),
-            (_, Some(name), ..) => self.waiting(name, &theme),
-            (.., None) => self.connect(&theme, cx),
-            _ if self.connecting => self.connect(&theme, cx),
-            (_, _, Some(parcel), _) => self.choose(parcel, &theme, cx),
-            (.., Some(target)) => self.home(&target, &theme, cx),
+impl Waydrop {
+    fn page(&self, page: &Page, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let content = match page {
+            Page::Number { name, number } => self.number(name, number, theme, cx),
+            Page::Waiting(name) => self.waiting(name, theme),
+            Page::Connect => self.connect(theme, cx),
+            // Sheets lie over the page they came up from.
+            Page::Choose(_) | Page::Home => match self.target().cloned() {
+                Some(target) => self.home(&target, theme, cx),
+                None => div(),
+            },
         };
+        // Its depth, as two pages can be there at once.
+        div().id(("page", page.depth() as usize)).absolute().top_0().size_full().bg(theme.window).pt(px(52.)).pb(px(28.)).px(px(16.)).child(content)
+    }
+}
+
+impl Render for Waydrop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.turn();
+        let theme = cx.theme().clone();
+        if self.turn.is_some() {
+            window.request_animation_frame();
+        }
+        // On whole pixels: text between two would shimmer.
+        let scale = window.scale_factor();
+        let whole = |length: f32| px((length * scale).round() / scale);
+        // Nothing is pressed on a page that's under another.
+        let shade = |covers: f32| div().id("shade").absolute().inset_0().occlude().bg(gpui::rgba((0.5 * covers * 255.) as u32));
+        let sheet = match (&self.page, &self.turn) {
+            (Page::Choose(label), turn) => Some((label.clone(), turn.as_ref().map_or(1., Turn::done))),
+            (_, Some(Turn { from: Page::Choose(label), .. })) => Some((label.clone(), 1. - self.turn.as_ref().map_or(1., Turn::done))),
+            _ => None,
+        };
+        let mut pages: Vec<gpui::AnyElement> = Vec::new();
+        match &self.turn {
+            Some(turn) if sheet.is_none() => {
+                let (here, there) = (self.page(&self.page, &theme, cx), self.page(&turn.from, &theme, cx));
+                // How much the upper page covers, and which one that is.
+                let (covers, lower, upper) = if turn.way == Way::In { (turn.done(), there, here) } else { (1. - turn.done(), here, there) };
+                let width = f32::from(window.viewport_size().width);
+                pages.push(lower.left(whole(-0.3 * width * covers)).into_any_element());
+                pages.push(shade(covers).into_any_element());
+                pages.push(upper.left(whole(width * (1. - covers))).into_any_element());
+            }
+            _ => pages.push(self.page(&self.page, &theme, cx).left_0().into_any_element()),
+        }
+        if let Some((label, covers)) = sheet {
+            let cancel = cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.parcel = None;
+                cx.notify();
+            });
+            pages.push(shade(covers).on_click(cancel).into_any_element());
+            pages.push(self.choose(&label, &theme, cx).bottom(whole(-self.sheet_height() * (1. - covers))).into_any_element());
+        }
         div()
             .size_full()
             .relative()
+            .overflow_hidden()
             .bg(theme.window)
             .text_color(theme.label)
             .text_size(px(17.))
             .line_height(px(22.))
-            .pt(px(52.))
-            .pb(px(28.))
-            .px(px(16.))
-            .child(screen)
+            .children(pages)
             .children(self.message.clone().map(|message| {
                 div().absolute().left(px(16.)).right(px(16.)).bottom(px(34.)).flex().justify_center().child(div().px(px(18.)).py(px(13.)).rounded(px(22.)).bg(theme.control_hover).text_size(px(15.)).line_height(px(20.)).child(message))
             }))

@@ -35,6 +35,7 @@ public final class Main extends WaykitActivity {
     static native void sharedText(String text);
     /** Something couldn't be opened, for the person to read. */
     static native void couldNot(String what);
+    static native void back();
 
     private static final int PICKED = 1;
     private WifiManager.MulticastLock hears;
@@ -54,6 +55,8 @@ public final class Main extends WaykitActivity {
         super.onNewIntent(intent);
         take(intent);
     }
+
+    @Override public void onBackPressed() { back(); }
 
     /** What another app shares. */
     private void take(Intent intent) {
@@ -164,6 +167,11 @@ public final class Main extends WaykitActivity {
             couldNot("This phone has no app to pick files with");
         }
     }
+
+    void leave() { runOnUiThread(() -> moveTaskToBack(true)); }
+
+    /** Whether animations are turned off in Android's settings. */
+    boolean isStill() { return Settings.Global.getFloat(getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f; }
 
     String deviceName() {
         String name = Settings.Global.getString(getContentResolver(), Settings.Global.DEVICE_NAME);

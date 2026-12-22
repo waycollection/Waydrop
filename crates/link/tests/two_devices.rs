@@ -246,3 +246,122 @@ fn devices_find_each_other() {
     let found = found.expect("the other device is found");
     assert_eq!((found.device.name.as_str(), found.at.port()), ("Other", 2222));
 }
+
+/// A connection that carries only so much from the sender, then breaks.
+fn breaks_after(bytes: usize, to: SocketAddr) -> SocketAddr {
+    use std::io::{Read, Write};
+    let listener = listen(0).unwrap();
+    let at = here(&listener);
+    thread::spawn(move || {
+        let (mut from, _) = listener.accept().unwrap();
+        let mut to = TcpStream::connect(to).unwrap();
+        let (mut back_from, mut back_to) = (to.try_clone().unwrap(), from.try_clone().unwrap());
+        thread::spawn(move || std::io::copy(&mut back_from, &mut back_to));
+        let (mut buffer, mut left) = ([0; 4096], bytes);
+        while left > 0 {
+            let wanted = left.min(buffer.len());
+            let Ok(got @ 1..) = from.read(&mut buffer[..wanted]) else { break };
+            to.write_all(&buffer[..got]).unwrap();
+            left -= got;
+        }
+        to.shutdown(std::net::Shutdown::Both).ok();
+        from.shutdown(std::net::Shutdown::Both).ok();
+    });
+    at
+}
+
+/// Bytes that can't be compressed, the same every time.
+fn noise(length: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect()
+}
+
+/// Sends once more, and gives how much was there before the first byte went.
+fn sent_again(file: &PathBuf, phone: &Side, desktop: &Side) -> (u64, Vec<PathBuf>) {
+    let listener = listen(0).unwrap();
+    let at = here(&listener);
+    let paired = Paired(vec![device(phone, "Phone")]);
+    thread::scope(|scope| {
+        let got = scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder.join("in"), |_, _, _| true));
+        let mut first = None;
+        send(&[file.clone()], &desktop.me.key, at, &phone.me, |sent, _| {
+            first.get_or_insert(sent);
+            true
+        })
+        .unwrap();
+        let Received::Files { files, .. } = got.join().unwrap().unwrap() else { panic!("not files") };
+        (first.unwrap_or(u64::MAX), files)
+    })
+}
+
+fn broken_off(phone: &Side, desktop: &Side, content: &[u8]) -> PathBuf {
+    let file = phone.folder.join("film.mp4");
+    fs::write(&file, content).unwrap();
+    let listener = listen(0).unwrap();
+    let at = breaks_after(1_500_000, here(&listener));
+    let paired = Paired(vec![device(phone, "Phone")]);
+    thread::scope(|scope| {
+        let got = scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder.join("in"), |_, _, _| true));
+        assert!(send(&[file.clone()], &desktop.me.key, at, &phone.me, |_, _| true).is_err());
+        assert!(got.join().unwrap().is_err());
+    });
+    assert!(!desktop.folder.join("in/film.mp4").exists(), "half a file never looks like a whole one");
+    file
+}
+
+#[test]
+fn a_broken_connection_goes_on_where_it_stopped() {
+    let (phone, desktop) = (side("resume-phone"), side("resume-desktop"));
+    let content = noise(4_000_000, 7);
+    let file = broken_off(&phone, &desktop, &content);
+    let (first, files) = sent_again(&file, &phone, &desktop);
+    assert!(first > 1_300_000 && first < 1_700_000, "went on from {first}");
+    assert!(fs::read(&files[0]).unwrap() == content);
+    assert_eq!(inside(&desktop), ["film.mp4"]);
+}
+
+#[test]
+fn a_file_that_changed_in_between_starts_over() {
+    let (phone, desktop) = (side("changed-phone"), side("changed-desktop"));
+    let file = broken_off(&phone, &desktop, &noise(4_000_000, 7));
+    let other = noise(4_000_000, 8);
+    fs::write(&file, &other).unwrap();
+    let (first, files) = sent_again(&file, &phone, &desktop);
+    assert!(first < 100_000, "went on from {first}");
+    assert!(fs::read(&files[0]).unwrap() == other);
+}
+
+#[test]
+fn a_file_that_is_there_already_is_not_sent_again() {
+    let (phone, desktop) = (side("twice-phone"), side("twice-desktop"));
+    let file = phone.folder.join("photo.jpg");
+    fs::write(&file, noise(1_000_000, 3)).unwrap();
+    sent_again(&file, &phone, &desktop);
+    let (first, files) = sent_again(&file, &phone, &desktop);
+    assert_eq!(first, u64::MAX, "nothing went");
+    assert_eq!(files, [desktop.folder.join("in/photo.jpg")]);
+    assert_eq!(inside(&desktop), ["photo.jpg"]);
+    // Another picture of the same name and size is another picture.
+    fs::write(&file, noise(1_000_000, 4)).unwrap();
+    sent_again(&file, &phone, &desktop);
+    assert_eq!(inside(&desktop), ["photo (2).jpg", "photo.jpg"]);
+}
+
+#[test]
+fn text_and_photos_mixed_arrive_whole() {
+    let (phone, desktop) = (side("mixed-phone"), side("mixed-desktop"));
+    let mut content = "The same words again and again. ".repeat(20_000).into_bytes();
+    content.extend(noise(900_000, 5));
+    content.extend("and words once more ".repeat(30_000).into_bytes());
+    let file = phone.folder.join("mixed.bin");
+    fs::write(&file, &content).unwrap();
+    let (_, files) = sent_again(&file, &phone, &desktop);
+    assert!(fs::read(&files[0]).unwrap() == content);
+}

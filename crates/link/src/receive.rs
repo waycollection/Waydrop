@@ -1,4 +1,7 @@
-use crate::{Answer, Ask, Channel, Device, Error, Identity, Offer, Paired};
+use crate::{
+    Answer, Ask, Channel, Device, Error, Has, Identity, Key, Offer, Paired,
+    content::{Unpacker, hash_start},
+};
 use std::{
     fs, io,
     net::{TcpListener, TcpStream},
@@ -66,12 +69,30 @@ pub fn receive(
     fs::create_dir_all(folder)?;
     channel.say(&Answer::Yes)?;
 
-    let (mut got, mut files) = (0, Vec::new());
-    for offer in offers {
-        match take(&mut channel, &offer, folder, |more| {
+    let mut has = Vec::new();
+    for offer in &offers {
+        has.push(what_is_there(folder, offer, &from.key).unwrap_or_default());
+    }
+    channel.say(&has)?;
+    channel.stream().set_read_timeout(Some(crate::send::CHECKING))?;
+    let starts: Vec<u64> = channel.hear()?;
+    set_up(channel.stream())?;
+    if starts.len() != offers.len() || starts.iter().zip(&has).any(|(start, has)| *start != 0 && *start != has.bytes) {
+        return Err(Error::Broken("it goes on from somewhere else"));
+    }
+
+    let (mut got, mut files, mut unpacker) = (starts.iter().sum(), Vec::new(), Unpacker::new()?);
+    for (offer, start) in offers.iter().zip(starts) {
+        let name = safe_name(&offer.name);
+        if start == offer.size && start > 0 && has_whole(folder, &name, start) {
+            files.push(folder.join(name));
+            continue;
+        }
+        let took = take(&mut channel, &mut unpacker, offer, start, &from.key, folder, |more| {
             got += more;
             progress(&from, got, total)
-        }) {
+        });
+        match took {
             Ok(path) => files.push(path),
             Err(error) => {
                 // Where it's this side's fault, the other should hear it: a full disk, mostly.
@@ -82,51 +103,89 @@ pub fn receive(
             }
         }
     }
+    // Together at the end: one at a time, thousands of small files would take minutes.
+    for path in &files {
+        fs::File::open(path)?.sync_all()?;
+    }
     channel.say(&Answer::Yes)?;
     Ok(Received::Files { from, files })
 }
 
-/// A file on its way, removed again unless it arrives whole.
-struct Unfinished(PathBuf);
+/// Where a file is until all of it has come. The same one is found again when the same device
+/// offers it again.
+fn unfinished_path(folder: &Path, offer: &Offer, from: &Key) -> PathBuf {
+    let from = String::from(*from);
+    folder.join(format!(".{}.{}-{:x}.waydrop", safe_name(&offer.name), &from[..8], offer.size))
+}
 
-impl Drop for Unfinished {
-    fn drop(&mut self) {
-        fs::remove_file(&self.0).ok();
-    }
+fn has_whole(folder: &Path, name: &str, size: u64) -> bool {
+    fs::symlink_metadata(folder.join(name)).is_ok_and(|about| about.is_file() && about.len() == size)
+}
+
+/// The file itself if there's one of that name and size, or the part of it from another time.
+fn what_is_there(folder: &Path, offer: &Offer, from: &Key) -> io::Result<Has> {
+    let name = safe_name(&offer.name);
+    let path = if has_whole(folder, &name, offer.size) { folder.join(name) } else { unfinished_path(folder, offer, from) };
+    let mut file = fs::File::open(path)?;
+    let bytes = file.metadata()?.len().min(offer.size);
+    Ok(Has { bytes, hash: hash_start(&mut file, bytes)? })
 }
 
 fn take(
     channel: &mut Channel<TcpStream>,
+    unpacker: &mut Unpacker,
     offer: &Offer,
+    start: u64,
+    from: &Key,
     folder: &Path,
     mut progress: impl FnMut(u64) -> bool,
 ) -> Result<PathBuf, Error> {
-    use io::Write;
-    let name = safe_name(&offer.name);
-    let (mut file, path) = new_file(folder, &format!(".{name}.waydrop"))?;
-    let unfinished = Unfinished(path);
-    let mut left = offer.size;
-    while left > 0 {
-        let piece = channel.read()?;
-        if piece.is_empty() || piece.len() as u64 > left {
-            return Err(Error::Broken("a file of another size than it said"));
+    use io::{Seek, Write};
+    let path = unfinished_path(folder, offer, from);
+    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
+    if file.try_lock().is_err() {
+        return Err(Error::Refused(format!("{} is already on its way", safe_name(&offer.name))));
+    }
+    file.set_len(start)?;
+    file.seek(io::SeekFrom::Start(start))?;
+    let mut left = offer.size - start;
+    let result = loop {
+        if left == 0 {
+            break Ok(());
         }
-        file.write_all(piece)?;
-        let more = piece.len() as u64;
+        // A connection that breaks leaves what came until then, to go on from another time.
+        let piece = match channel.read() {
+            Ok(piece) => piece,
+            Err(error) => return Err(error),
+        };
+        let part = match unpacker.unpack(piece) {
+            Ok(part) if part.is_empty() || part.len() as u64 > left => break Err(Error::Broken("a file of another size than it said")),
+            Ok(part) => part,
+            Err(error) => break Err(error),
+        };
+        if let Err(error) = file.write_all(part) {
+            break Err(error.into());
+        }
+        let more = part.len() as u64;
         left -= more;
         if !progress(more) {
-            return Err(Error::Stopped);
+            break Err(Error::Stopped);
         }
-    }
-    file.sync_all()?;
+    };
     drop(file);
-    // Takes the name first, empty, so that nothing that's there is ever replaced.
-    let (_, place) = new_file(folder, &name)?;
-    if let Err(error) = fs::rename(&unfinished.0, &place) {
-        fs::remove_file(&place).ok();
-        return Err(error.into());
+    let result = result.and_then(|()| {
+        // Takes the name first, empty, so that nothing that's there is ever replaced.
+        let (_, place) = new_file(folder, &safe_name(&offer.name))?;
+        if let Err(error) = fs::rename(&path, &place) {
+            fs::remove_file(&place).ok();
+            return Err(error.into());
+        }
+        Ok(place)
+    });
+    if result.is_err() {
+        fs::remove_file(&path).ok();
     }
-    Ok(place)
+    result
 }
 
 /// A new file in the folder: `name`, or "name (2)" and so on where that's taken.
@@ -155,7 +214,8 @@ pub(crate) fn is_hidden(c: char) -> bool {
 /// A name another device gave a file, as a name in one folder on this one: no way out of the
 /// folder, nothing hidden, not too long.
 pub fn safe_name(name: &str) -> String {
-    /// Leaves room for " (9999)" and the ending of an unfinished one, within the usual 255.
+    /// Leaves room for " (9999)" and for what an unfinished one has around it, within the usual
+    /// 255.
     const LONGEST: usize = 200;
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let name: String = name.chars().filter(|c| !is_hidden(*c)).map(|c| if r#"<>:"|?*"#.contains(c) { '_' } else { c }).collect();

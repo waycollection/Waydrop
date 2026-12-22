@@ -3,8 +3,19 @@
 //!
 //! Everything between two devices goes through the Noise protocol (`XX`), so it's encrypted and
 //! each side knows the other by its key. Pairing is what makes a key trusted: see [`pair`].
+//!
+//! How files go:
+//!
+//! 1. The sender offers all of them at once: names and sizes.
+//! 2. The receiver says what it has of each already, a part from a connection that broke or the
+//!    whole file, with the hash of it.
+//! 3. The sender answers from where it goes on with each: only where the hash is the same.
+//! 4. Then come all the files, one right after the other with nothing to wait for, in pieces that
+//!    are each compressed if that makes them smaller.
+//! 5. The receiver says that everything is on its disk.
 
 mod channel;
+mod content;
 mod device;
 mod find;
 mod pair;
@@ -78,6 +89,13 @@ pub(crate) enum Ask {
 pub struct Offer {
     pub name: String,
     pub size: u64,
+}
+
+/// How much of a file the receiver has, from its start.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub(crate) struct Has {
+    pub bytes: u64,
+    pub hash: [u8; 32],
 }
 
 #[derive(Serialize, Deserialize, Debug)]

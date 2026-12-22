@@ -5,10 +5,12 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::io::{Read, Write};
 
 const NOISE: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
-const PROLOGUE: &[u8] = b"waydrop 1";
+const PROLOGUE: &[u8] = b"waydrop 2";
 /// The most Noise puts in one message, and how much of it is its own.
 const MESSAGE: usize = 65535;
 const TAG: usize = 16;
+/// What goes before each message: how long it is.
+const LENGTH: usize = 2;
 /// The most content that goes in one message.
 pub(crate) const PIECE: usize = MESSAGE - TAG;
 
@@ -42,12 +44,12 @@ impl<S: Read + Write> Channel<S> {
     }
 
     fn shake_hands(mut stream: S, mut noise: snow::HandshakeState) -> Result<Self, Error> {
-        let mut sealed = vec![0; MESSAGE];
+        let mut sealed = vec![0; LENGTH + MESSAGE];
         let mut opened = vec![0; MESSAGE];
         while !noise.is_handshake_finished() {
             if noise.is_my_turn() {
-                let length = noise.write_message(&[], &mut sealed)?;
-                write_frame(&mut stream, &sealed[..length])?;
+                let length = noise.write_message(&[], &mut sealed[LENGTH..])?;
+                write_frame(&mut stream, &mut sealed, length)?;
             } else {
                 let length = read_frame(&mut stream, &mut sealed)?;
                 noise.read_message(&sealed[..length], &mut opened)?;
@@ -60,8 +62,8 @@ impl<S: Read + Write> Channel<S> {
 
     /// Sends up to [`PIECE`] bytes.
     pub(crate) fn write(&mut self, content: &[u8]) -> Result<(), Error> {
-        let length = self.noise.write_message(content, &mut self.sealed)?;
-        write_frame(&mut self.stream, &self.sealed[..length])
+        let length = self.noise.write_message(content, &mut self.sealed[LENGTH..])?;
+        write_frame(&mut self.stream, &mut self.sealed, length)
     }
 
     pub(crate) fn read(&mut self) -> Result<&[u8], Error> {
@@ -103,9 +105,11 @@ impl<S: Read + Write> Channel<S> {
     }
 }
 
-fn write_frame(stream: &mut impl Write, frame: &[u8]) -> Result<(), Error> {
-    stream.write_all(&(frame.len() as u16).to_be_bytes())?;
-    stream.write_all(frame)?;
+/// Sends the message of `length` bytes that follows the room for its length, all at once: apart,
+/// each length would go out as a packet of its own.
+fn write_frame(stream: &mut impl Write, frame: &mut [u8], length: usize) -> Result<(), Error> {
+    frame[..LENGTH].copy_from_slice(&(length as u16).to_be_bytes());
+    stream.write_all(&frame[..LENGTH + length])?;
     Ok(stream.flush()?)
 }
 

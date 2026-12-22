@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = Device { key: me.key, name: name.into(), kind };
     let start = Instant::now();
     let finder = Finder::new(device, listener.local_addr()?.port(), move |found| drop(heard.send(found)))?;
-    let mut find = |wanted: &dyn Fn(&Found) -> bool| {
+    let find = |wanted: &dyn Fn(&Found) -> bool| {
         for _ in 0..10 {
             finder.ask().ok();
             let until = Instant::now() + Duration::from_secs(1);

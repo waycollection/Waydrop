@@ -24,6 +24,10 @@ impl Drop for Side {
     }
 }
 
+fn open(files: &[PathBuf]) -> Vec<Source> {
+    files.iter().map(|path| Source::open(path).unwrap()).collect()
+}
+
 fn here(listener: &TcpListener) -> SocketAddr {
     ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into()
 }
@@ -126,7 +130,7 @@ fn sent(files: &[PathBuf], from: &Side, to: &Side, knows: bool, go_on: bool) -> 
     let paired = Paired(if knows { vec![device(from, "Phone")] } else { vec![] });
     thread::scope(|scope| {
         let got = scope.spawn(|| receive(listener.accept().unwrap().0, &to.me, &paired, &to.folder.join("in"), |_, _, _| true));
-        let sent = send(files, &to.me.key, at, &from.me, |_, _| go_on);
+        let sent = send(open(files), &to.me.key, at, &from.me, |_, _| go_on);
         (sent, got.join().unwrap())
     })
 }
@@ -192,7 +196,7 @@ fn nothing_goes_to_a_device_that_only_took_the_address() {
     let paired = Paired(vec![device(&phone, "Phone")]);
     let result = thread::scope(|scope| {
         scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder.join("in"), |_, _, _| true).is_err());
-        send(&[file], &other.key, at, &phone.me, |_, _| true)
+        send(open(&[file]), &other.key, at, &phone.me, |_, _| true)
     });
     assert!(matches!(result, Err(Error::WrongDevice)), "{result:?}");
 }
@@ -291,7 +295,7 @@ fn sent_again(file: &PathBuf, phone: &Side, desktop: &Side) -> (u64, Vec<PathBuf
     thread::scope(|scope| {
         let got = scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder.join("in"), |_, _, _| true));
         let mut first = None;
-        send(&[file.clone()], &desktop.me.key, at, &phone.me, |sent, _| {
+        send(open(&[file.clone()]), &desktop.me.key, at, &phone.me, |sent, _| {
             first.get_or_insert(sent);
             true
         })
@@ -309,7 +313,7 @@ fn broken_off(phone: &Side, desktop: &Side, content: &[u8]) -> PathBuf {
     let paired = Paired(vec![device(phone, "Phone")]);
     thread::scope(|scope| {
         let got = scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder.join("in"), |_, _, _| true));
-        assert!(send(&[file.clone()], &desktop.me.key, at, &phone.me, |_, _| true).is_err());
+        assert!(send(open(&[file.clone()]), &desktop.me.key, at, &phone.me, |_, _| true).is_err());
         assert!(got.join().unwrap().is_err());
     });
     assert!(!desktop.folder.join("in/film.mp4").exists(), "half a file never looks like a whole one");
@@ -364,4 +368,19 @@ fn text_and_photos_mixed_arrive_whole() {
     fs::write(&file, &content).unwrap();
     let (_, files) = sent_again(&file, &phone, &desktop);
     assert!(fs::read(&files[0]).unwrap() == content);
+}
+
+#[test]
+fn copied_text_arrives() {
+    let (phone, desktop) = (side("text-phone"), side("text-desktop"));
+    let listener = listen(0).unwrap();
+    let at = here(&listener);
+    let paired = Paired(vec![device(&phone, "Phone")]);
+    let long = "\"نسخ\"\n\u{1}".repeat(40_000);
+    thread::scope(|scope| {
+        let got = scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder, |_, _, _| true));
+        send_text(&long, &desktop.me.key, at, &phone.me).unwrap();
+        let Received::Text { text, .. } = got.join().unwrap().unwrap() else { panic!("not text") };
+        assert!(text == long);
+    });
 }

@@ -56,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let size: u64 = files.iter().filter_map(|file| file.metadata().ok()).map(|about| about.len()).sum();
                         println!("{} files from {}, {:.1} MB/s", files.len(), from.name, size as f64 / 1e6 / start.elapsed().as_secs_f64());
                     }
+                    Ok(Received::Text { from, text }) => println!("text from {}: {text}", from.name),
                     Ok(Received::Pairing(mut channel, asked)) => match accept_pairing(&mut channel, asked, name, kind, is_same) {
                         Ok(device) => {
                             println!("paired with {}", device.name);
@@ -81,13 +82,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let found = find(&|found| paired.find(&found.device.key).is_some())?;
             let start = Instant::now();
             let mut all = 0;
-            send(&files, &found.device.key, found.at, &me, |_, total| {
+            let files = files.iter().map(|path| Source::open(path)).collect::<Result<_, _>>()?;
+            send(files, &found.device.key, found.at, &me, |_, total| {
                 all = total;
                 true
             })?;
             println!("sent {:.1} MB at {:.1} MB/s", all as f64 / 1e6, all as f64 / 1e6 / start.elapsed().as_secs_f64());
         }
-        _ => return Err("receive, pair or send".into()),
+        Some("text") => {
+            let found = find(&|found| paired.find(&found.device.key).is_some())?;
+            send_text(&args.next().ok_or("which text?")?.to_string_lossy(), &found.device.key, found.at, &me)?;
+            println!("sent");
+        }
+        _ => return Err("receive, pair, send or text".into()),
     }
     Ok(())
 }

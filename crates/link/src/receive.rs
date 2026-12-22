@@ -22,6 +22,8 @@ pub struct Asked {
 pub enum Received {
     /// Files that are in the folder now.
     Files { from: Device, files: Vec<PathBuf> },
+    /// Something that was copied there.
+    Text { from: Device, text: String },
     /// A wish to pair, with the channel to answer it on.
     Pairing(Box<Channel<TcpStream>>, Asked),
 }
@@ -49,19 +51,27 @@ pub fn receive(
 ) -> Result<Received, Error> {
     set_up(&stream)?;
     let mut channel = Channel::accept(stream, me)?;
-    let offers = match channel.hear()? {
+    let what = match channel.hear()? {
         Ask::Pair { name, kind, promise } => {
             let device = Device { key: channel.peer, name: crate::pair::shown_name(&name), kind };
             // The person reads the number and looks at the other screen.
             channel.stream().set_read_timeout(Some(Duration::from_secs(120)))?;
             return Ok(Received::Pairing(Box::new(channel), Asked { device, name, promise }));
         }
-        Ask::Send { files } => files,
+        what => what,
     };
     let Some(from) = paired.find(&channel.peer).cloned() else {
         let why = "These devices aren't paired";
         channel.say(&Answer::No { why: why.into() })?;
         return Err(Error::Refused(why.into()));
+    };
+    let offers = match what {
+        Ask::Send { files } => files,
+        Ask::Text { text } => {
+            channel.say(&Answer::Yes)?;
+            return Ok(Received::Text { from, text });
+        }
+        Ask::Pair { .. } => unreachable!("answered above"),
     };
     let Some(total) = offers.iter().try_fold(0u64, |sum, offer| sum.checked_add(offer.size)) else {
         return Err(Error::Broken("files larger than there can be"));

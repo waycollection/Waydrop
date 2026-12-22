@@ -27,7 +27,7 @@ pub use device::{Device, Identity, Key, Kind, Paired};
 pub use find::{Finder, Found};
 pub use pair::{accept_pairing, pair};
 pub use receive::{Asked, Received, listen, receive, safe_name};
-pub use send::send;
+pub use send::{Source, send, send_text};
 
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +82,7 @@ impl From<snow::Error> for Error {
 pub(crate) enum Ask {
     Pair { name: String, kind: Kind, promise: [u8; 32] },
     Send { files: Vec<Offer> },
+    Text { text: String },
 }
 
 /// A file about to be sent.

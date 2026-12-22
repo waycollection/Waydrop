@@ -1,0 +1,12 @@
+[package]
+name = "waydrop-service"
+description = "Waydrop behind its screens: listens, pairs, sends and receives, and tells what happens."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures-channel = "0.3"
+log = "0.4"
+waydrop-link = { path = "../link" }

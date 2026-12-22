@@ -6,38 +6,67 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     net::{SocketAddr, TcpStream},
-    path::PathBuf,
+    path::Path,
     time::Duration,
 };
+
+/// More than anyone copies, and well within one message even with everything escaped.
+const MOST_TEXT: usize = 500_000;
 
 /// How long either side may take to look through what's there already.
 pub(crate) const CHECKING: Duration = Duration::from_secs(180);
 
+/// A file to send. Phones give files already opened, without a path.
+pub struct Source {
+    pub name: String,
+    pub file: File,
+}
+
+impl Source {
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        Ok(Source { name, file: File::open(path)? })
+    }
+}
+
+fn connect(to: &Key, at: SocketAddr, me: &Identity) -> Result<Channel<TcpStream>, Error> {
+    let stream = TcpStream::connect_timeout(&at, Duration::from_secs(5))?;
+    crate::receive::set_up(&stream)?;
+    let channel = Channel::open(stream, me)?;
+    if channel.peer != *to {
+        return Err(Error::WrongDevice);
+    }
+    Ok(channel)
+}
+
+/// Sends copied text to a paired device.
+pub fn send_text(text: &str, to: &Key, at: SocketAddr, me: &Identity) -> Result<(), Error> {
+    if text.len() > MOST_TEXT {
+        return Err(Error::Refused("That's too much text to copy. Send it as a file.".into()));
+    }
+    let mut channel = connect(to, at, me)?;
+    channel.say(&Ask::Text { text: text.into() })?;
+    hear_yes(&mut channel)
+}
+
 /// Sends files to a paired device, or what's missing there of them. `progress` gets the bytes sent and those there are in all, and
 /// stops everything by answering `false`.
 pub fn send(
-    files: &[PathBuf],
+    files: Vec<Source>,
     to: &Key,
     at: SocketAddr,
     me: &Identity,
     mut progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<(), Error> {
     let mut opened = Vec::new();
-    for path in files {
-        let file = File::open(path)?;
+    for Source { name, file } in files {
         let about = file.metadata()?;
         if !about.is_file() {
-            return Err(Error::Refused(format!("{} isn't a file", path.display())));
+            return Err(Error::Refused(format!("{name} isn't a file")));
         }
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         opened.push((file, Offer { name, size: about.len() }));
     }
-    let stream = TcpStream::connect_timeout(&at, Duration::from_secs(5))?;
-    crate::receive::set_up(&stream)?;
-    let mut channel = Channel::open(stream, me)?;
-    if channel.peer != *to {
-        return Err(Error::WrongDevice);
-    }
+    let mut channel = connect(to, at, me)?;
     channel.say(&Ask::Send { files: opened.iter().map(|(_, offer)| offer.clone()).collect() })?;
     hear_yes(&mut channel)?;
 

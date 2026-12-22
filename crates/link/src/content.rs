@@ -1,22 +1,34 @@
-//! What's in a file, on its way: in pieces, compressed where that helps.
+//! What's in files, on its way: in pieces, compressed where that helps.
+//!
+//! All the compressed pieces of a transfer are one stream, across files too, so each can refer to
+//! what came before it. Photos, videos and archives don't get any smaller and go as they are,
+//! outside of that stream.
 
 use crate::{Error, channel::PIECE};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
 };
+use zstd::stream::raw::{CParameter, DParameter, Decoder, Encoder, InBuffer, Operation, OutBuffer};
 
-/// The most of a file that goes in one piece, after the byte that says how it's packed.
-pub(crate) const PART: usize = PIECE - 1;
+/// How much of a file is read and packed at once.
+pub(crate) const CHUNK: usize = 256 << 10;
+/// The most that goes in one piece, after the byte that says what it is.
+const PART: usize = PIECE - 1;
 const PLAIN: u8 = 0;
 const ZSTD: u8 = 1;
-/// What the sender says instead of a piece when the person stopped it.
+/// What the sender says instead of a piece when the person stopped it, and after the last one.
 pub(crate) const STOPPED: &[u8] = &[2];
+pub(crate) const END: &[u8] = &[3];
+/// Smaller than this by a tenth at least, or it's not worth the other side's time.
+const WORTH: usize = 9;
+/// 8 MB: as far back as a piece can refer, and what the other side has to remember.
+const WINDOW: u32 = 23;
 
-/// Packs pieces of files. Photos, videos and archives don't get any smaller: after one try that
-/// didn't help, the next ones aren't tried.
 pub(crate) struct Packer {
-    zstd: zstd::bulk::Compressor<'static>,
+    stream: Encoder<'static>,
+    tries: zstd::bulk::Compressor<'static>,
+    tried: Vec<u8>,
     packed: Vec<u8>,
     skip: u32,
     misses: u32,
@@ -24,8 +36,9 @@ pub(crate) struct Packer {
 
 impl Packer {
     pub fn new() -> io::Result<Self> {
-        // The fastest level already keeps up with any Wi-Fi, on a phone too.
-        Ok(Packer { zstd: zstd::bulk::Compressor::new(1)?, packed: vec![0; PIECE], skip: 0, misses: 0 })
+        let mut stream = Encoder::new(3)?;
+        stream.set_parameter(CParameter::WindowLog(WINDOW))?;
+        Ok(Packer { stream, tries: zstd::bulk::Compressor::new(1)?, tried: vec![0; 32 << 10], packed: vec![0; CHUNK + (CHUNK >> 4)], skip: 0, misses: 0 })
     }
 
     /// For a new file, which may be of another kind.
@@ -33,49 +46,84 @@ impl Packer {
         (self.skip, self.misses) = (0, 0);
     }
 
-    pub fn pack(&mut self, part: &[u8]) -> &[u8] {
+    /// Whether a chunk gets smaller, from a bit of its middle. After one that didn't, fewer are
+    /// tried.
+    fn is_worth_it(&mut self, chunk: &[u8]) -> bool {
         if self.skip > 0 {
             self.skip -= 1;
+            return false;
+        }
+        let length = chunk.len().min(self.tried.len());
+        let start = (chunk.len() - length) / 2;
+        let room = length * WORTH / 10;
+        let fits = self.tries.compress_to_buffer(&chunk[start..start + length], &mut self.tried[..room]).is_ok();
+        if fits {
+            self.misses = 0;
         } else {
-            // It has to save a tenth to be worth the other side's time.
-            let room = part.len() * 9 / 10;
-            match self.zstd.compress_to_buffer(part, &mut self.packed[1..1 + room]) {
-                Ok(length) => {
-                    self.misses = 0;
-                    self.packed[0] = ZSTD;
-                    return &self.packed[..1 + length];
-                }
-                Err(_) => {
-                    self.misses = (self.misses + 1).min(8);
-                    self.skip = 1 << self.misses;
-                }
+            self.misses = (self.misses + 1).min(6);
+            self.skip = 1 << self.misses;
+        }
+        fits
+    }
+
+    /// Gives a chunk of up to [`CHUNK`] as pieces.
+    pub fn pack(&mut self, chunk: &[u8], mut give: impl FnMut(Vec<u8>) -> Result<(), Error>) -> Result<(), Error> {
+        let mut give_all = |kind: u8, content: &[u8]| content.chunks(PART).try_for_each(|part| give([&[kind], part].concat()));
+        // Very small files are left to the stream: alone they never seem worth it.
+        if chunk.len() > 512 && !self.is_worth_it(chunk) {
+            return give_all(PLAIN, chunk);
+        }
+        let mut from = InBuffer::around(chunk);
+        while from.pos() < chunk.len() {
+            let mut to = OutBuffer::around(&mut self.packed[..]);
+            self.stream.run(&mut from, &mut to)?;
+            give_all(ZSTD, to.as_slice())?;
+        }
+        // So that all of this chunk can be unpacked before the next one is there.
+        loop {
+            let mut to = OutBuffer::around(&mut self.packed[..]);
+            let left = self.stream.flush(&mut to)?;
+            give_all(ZSTD, to.as_slice())?;
+            if left == 0 {
+                return Ok(());
             }
         }
-        self.packed[0] = PLAIN;
-        self.packed[1..1 + part.len()].copy_from_slice(part);
-        &self.packed[..1 + part.len()]
     }
 }
 
 pub(crate) struct Unpacker {
-    zstd: zstd::bulk::Decompressor<'static>,
+    stream: Decoder<'static>,
     part: Vec<u8>,
 }
 
 impl Unpacker {
     pub fn new() -> io::Result<Self> {
-        Ok(Unpacker { zstd: zstd::bulk::Decompressor::new()?, part: vec![0; PART] })
+        let mut stream = Decoder::new()?;
+        // No more memory than an honest sender needs.
+        stream.set_parameter(DParameter::WindowLogMax(WINDOW))?;
+        Ok(Unpacker { stream, part: vec![0; 128 << 10] })
     }
 
-    /// Never gives more than [`PART`], whatever a piece claims to hold.
-    pub fn unpack<'a>(&'a mut self, piece: &'a [u8]) -> Result<&'a [u8], Error> {
+    /// Gives what's in a piece, bit by bit: it can be far more than the piece itself. It's for
+    /// `take` to stop at what the file should be.
+    pub fn unpack(&mut self, piece: &[u8], mut take: impl FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> {
         match piece {
             STOPPED => Err(Error::Stopped),
-            [PLAIN, part @ ..] => Ok(part),
+            [PLAIN, part @ ..] if !part.is_empty() => take(part),
             [ZSTD, packed @ ..] => {
-                let length =
-                    self.zstd.decompress_to_buffer(packed, &mut self.part[..]).map_err(|_| Error::Broken("a piece can't be unpacked"))?;
-                Ok(&self.part[..length])
+                let mut from = InBuffer::around(packed);
+                loop {
+                    let mut to = OutBuffer::around(&mut self.part[..]);
+                    self.stream.run(&mut from, &mut to).map_err(|_| Error::Broken("a piece can't be unpacked"))?;
+                    let got = to.as_slice();
+                    let is_full = got.len() == 128 << 10;
+                    if !got.is_empty() {
+                        take(got)?;
+                    }
+                    if from.pos() == packed.len() && !is_full {
+                        return Ok(());
+                    }
+                }
             }
             _ => Err(Error::Broken("a piece of an unknown kind")),
         }

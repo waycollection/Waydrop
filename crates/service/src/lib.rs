@@ -1,6 +1,9 @@
 //! Waydrop behind its screens. A [`Service`] does everything on threads of its own and says what
 //! happens as [`Event`]s, which the phone's and the computer's app both show in their own way.
 
+mod names;
+mod turn;
+
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use std::{
     collections::{HashMap, HashSet},
@@ -14,8 +17,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub use names::{What, label, size};
+pub use turn::{Turn, Way};
 pub use waydrop_link::{Device, Key, Kind, Source};
-use waydrop_link::{Channel, Error, Finder, Found, Identity, Paired, Received};
+use waydrop_link::{Channel, Error, Finder, Found, Identity, Offer, Paired, Received};
 
 /// One thing being sent or received.
 pub type Id = u64;
@@ -29,7 +34,8 @@ pub enum Event {
     Paired(Device),
     /// It didn't work out, with what to tell the person. None if it was declined here.
     NotPaired(Option<String>),
-    Progress { id: Id, other: Device, incoming: bool, done: u64, total: u64 },
+    /// `names` are the files that are coming, and empty for what's sent.
+    Progress { id: Id, other: Device, incoming: bool, names: Vec<String>, done: u64, total: u64 },
     Sent { id: Id, to: Device },
     Received { id: Id, from: Device, files: Vec<PathBuf> },
     Text { from: Device, text: String },
@@ -149,7 +155,7 @@ impl Service {
     pub fn send(&self, files: Vec<Source>, to: Device) -> Id {
         self.sending(to, move |inner, id, to, at| {
             let mut told = Told::default();
-            waydrop_link::send(files, &to.key, at, &inner.me, |done, total| inner.progress(id, to, false, done, total, &mut told))
+            waydrop_link::send(files, &to.key, at, &inner.me, |done, total| inner.progress(id, to, None, done, total, &mut told))
         })
     }
 
@@ -242,9 +248,9 @@ impl Inner {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let paired = self.paired.lock().unwrap().clone();
         let (mut last, mut has_begun) = (Told::default(), false);
-        let result = waydrop_link::receive(stream, &self.me, &paired, &self.folder, |from, done, total| {
+        let result = waydrop_link::receive(stream, &self.me, &paired, &self.folder, |from, offers, done, total| {
             has_begun = true;
-            self.progress(id, from, true, done, total, &mut last)
+            self.progress(id, from, Some(offers), done, total, &mut last)
         });
         self.stopped.lock().unwrap().remove(&id);
         match result {
@@ -267,10 +273,11 @@ impl Inner {
     }
 
     /// Tells how far it is, not more often than a screen can show, and whether to go on.
-    fn progress(&self, id: Id, other: &Device, incoming: bool, done: u64, total: u64, told: &mut Told) -> bool {
+    fn progress(&self, id: Id, other: &Device, incoming: Option<&[Offer]>, done: u64, total: u64, told: &mut Told) -> bool {
         if told.0.is_none_or(|last| last.elapsed() > Duration::from_millis(40)) {
             told.0 = Some(Instant::now());
-            self.tell(Event::Progress { id, other: other.clone(), incoming, done, total });
+            let names = incoming.unwrap_or_default().iter().map(|offer| waydrop_link::safe_name(&offer.name)).collect();
+            self.tell(Event::Progress { id, other: other.clone(), incoming: incoming.is_some(), names, done, total });
         }
         !self.stopped.lock().unwrap().contains(&id)
     }

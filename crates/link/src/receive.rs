@@ -1,11 +1,16 @@
 use crate::{
     Answer, Ask, Channel, Device, Error, Has, Identity, Key, Offer, Paired,
-    content::{Unpacker, hash_start},
+    content::{END, Unpacker, hash_start},
+    send::AHEAD,
 };
 use std::{
     fs, io,
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
     time::Duration,
 };
 
@@ -41,13 +46,13 @@ pub(crate) fn set_up(stream: &TcpStream) -> io::Result<()> {
 }
 
 /// Takes what comes over one connection. Files are only taken from paired devices, and never
-/// replace one that's there. `progress` is as in [`crate::send`].
+/// replace one that's there. `progress` is as in [`crate::send`], with what's being sent.
 pub fn receive(
     stream: TcpStream,
     me: &Identity,
     paired: &Paired,
     folder: &Path,
-    mut progress: impl FnMut(&Device, u64, u64) -> bool,
+    mut progress: impl FnMut(&Device, &[Offer], u64, u64) -> bool + Send,
 ) -> Result<Received, Error> {
     set_up(&stream)?;
     let mut channel = Channel::accept(stream, me)?;
@@ -91,32 +96,39 @@ pub fn receive(
         return Err(Error::Broken("it goes on from somewhere else"));
     }
 
-    let (mut got, mut files, mut unpacker) = (starts.iter().sum(), Vec::new(), Unpacker::new()?);
-    for (offer, start) in offers.iter().zip(starts) {
-        let name = safe_name(&offer.name);
-        if start == offer.size && start > 0 && has_whole(folder, &name, start) {
-            files.push(folder.join(name));
-            continue;
-        }
-        let took = take(&mut channel, &mut unpacker, offer, start, &from.key, folder, |more| {
-            got += more;
-            progress(&from, got, total)
+    let mut got = starts.iter().sum();
+    let files = std::thread::scope(|scope| {
+        let (gives, pieces) = sync_channel(AHEAD);
+        let (from, offers) = (&from, &offers);
+        let writer = scope.spawn(move || {
+            write(pieces, offers, starts, &from.key, folder, |more| {
+                got += more;
+                progress(from, offers, got, total)
+            })
         });
-        match took {
-            Ok(path) => files.push(path),
-            Err(error) => {
-                // Where it's this side's fault, the other should hear it: a full disk, mostly.
-                if let Error::Io(error) = &error {
-                    channel.say(&Answer::No { why: error.to_string() }).ok();
+        // Reads until the end, the connection breaks, or the writer gives up.
+        let broke = loop {
+            match channel.read() {
+                Ok(piece) => {
+                    let is_end = piece == END;
+                    if gives.send(piece.to_vec()).is_err() || is_end {
+                        break None;
+                    }
                 }
-                return Err(error);
+                Err(error) => break Some(error),
             }
+        };
+        drop(gives);
+        match (writer.join().expect("the writer doesn't panic"), broke) {
+            (Err(Error::Io(error)), Some(broke)) if error.kind() == io::ErrorKind::UnexpectedEof => Err(broke),
+            (Err(Error::Io(error)), _) => {
+                // This side's fault, so the other should hear it: a full disk, mostly.
+                channel.say(&Answer::No { why: error.to_string() }).ok();
+                Err(Error::Io(error))
+            }
+            (result, _) => result,
         }
-    }
-    // Together at the end: one at a time, thousands of small files would take minutes.
-    for path in &files {
-        fs::File::open(path)?.sync_all()?;
-    }
+    })?;
     channel.say(&Answer::Yes)?;
     Ok(Received::Files { from, files })
 }
@@ -141,14 +153,106 @@ fn what_is_there(folder: &Path, offer: &Offer, from: &Key) -> io::Result<Has> {
     Ok(Has { bytes, hash: hash_start(&mut file, bytes)? })
 }
 
+/// Up to this size, files are written once they're all there, many at a time. On phones every step
+/// with a file takes a while, whatever its size, but many can go on at once.
+const SMALL: u64 = 256 << 10;
+const WRITERS: usize = 16;
+
+/// A small file, all of it, and which one it is.
+type Small = (usize, String, Vec<u8>);
+
+/// Unpacks and writes all the files.
+fn write(
+    pieces: Receiver<Vec<u8>>,
+    offers: &[Offer],
+    starts: Vec<u64>,
+    from: &Key,
+    folder: &Path,
+    progress: impl FnMut(u64) -> bool,
+) -> Result<Vec<PathBuf>, Error> {
+    let small = offers.iter().filter(|offer| offer.size <= SMALL).count();
+    let (gives, waits) = sync_channel::<Small>(WRITERS);
+    let waits = Mutex::new(waits);
+    let written = Mutex::new(Vec::new());
+    let write_some = || -> Result<(), Error> {
+        loop {
+            // Ends when there won't be any more.
+            let Ok((at, name, content)) = waits.lock().unwrap().recv() else { return Ok(()) };
+            let (file, path) = new_file(folder, &name)?;
+            if let Err(error) = io::Write::write_all(&mut &file, &content).and_then(|()| file.sync_all()) {
+                fs::remove_file(&path).ok();
+                return Err(error.into());
+            }
+            written.lock().unwrap().push((at, path));
+        }
+    };
+    let mut files = std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..small.min(WRITERS)).map(|_| scope.spawn(write_some)).collect();
+        let files = unpack(pieces, offers, starts, from, folder, gives, progress);
+        // What a writer says comes first: without one left, unpacking stops with less to say.
+        writers.into_iter().try_for_each(|writer| writer.join().expect("writers don't panic"))?;
+        files
+    })?;
+    files.extend(written.into_inner().unwrap());
+    files.sort_by_key(|(at, _)| *at);
+    Ok(files.into_iter().map(|(_, path)| path).collect())
+}
+
+/// Unpacks everything in the order it comes. Small files go to `writers`, and the others are
+/// written here.
+fn unpack(
+    pieces: Receiver<Vec<u8>>,
+    offers: &[Offer],
+    starts: Vec<u64>,
+    from: &Key,
+    folder: &Path,
+    writers: SyncSender<Small>,
+    mut progress: impl FnMut(u64) -> bool,
+) -> Result<Vec<(usize, PathBuf)>, Error> {
+    let (mut files, mut unpacker) = (Vec::new(), Unpacker::new()?);
+    for (at, (offer, start)) in offers.iter().zip(starts).enumerate() {
+        let name = safe_name(&offer.name);
+        if start == offer.size && start > 0 && has_whole(folder, &name, start) {
+            files.push((at, folder.join(name)));
+        } else if offer.size <= SMALL && start == 0 {
+            let mut content = Vec::with_capacity(offer.size as usize);
+            while (content.len() as u64) < offer.size {
+                let piece = pieces.recv().map_err(|_| broken_off())?;
+                unpacker.unpack(&piece, |part| {
+                    if (content.len() + part.len()) as u64 > offer.size {
+                        return Err(Error::Broken("a file of another size than it said"));
+                    }
+                    content.extend_from_slice(part);
+                    if progress(part.len() as u64) { Ok(()) } else { Err(Error::Stopped) }
+                })?;
+            }
+            writers.send((at, name, content)).map_err(|_| Error::Stopped)?;
+        } else {
+            files.push((at, take(&pieces, &mut unpacker, offer, start, from, folder, &mut progress)?));
+        }
+    }
+    // What's left of the stream has nothing in it any more.
+    loop {
+        let piece = pieces.recv().map_err(|_| broken_off())?;
+        if piece == END {
+            return Ok(files);
+        }
+        unpacker.unpack(&piece, |_| Err(Error::Broken("more than it said")))?;
+    }
+}
+
+fn broken_off() -> Error {
+    Error::Io(io::ErrorKind::UnexpectedEof.into())
+}
+
 fn take(
-    channel: &mut Channel<TcpStream>,
+    pieces: &Receiver<Vec<u8>>,
     unpacker: &mut Unpacker,
     offer: &Offer,
     start: u64,
     from: &Key,
     folder: &Path,
-    mut progress: impl FnMut(u64) -> bool,
+    progress: &mut impl FnMut(u64) -> bool,
 ) -> Result<PathBuf, Error> {
     use io::{Seek, Write};
     let path = unfinished_path(folder, offer, from);
@@ -160,29 +264,19 @@ fn take(
     file.set_len(start)?;
     file.seek(io::SeekFrom::Start(start))?;
     let mut left = offer.size - start;
-    let result = loop {
-        if left == 0 {
-            break Ok(());
-        }
+    let mut result = Ok(());
+    while left > 0 && result.is_ok() {
         // A connection that breaks leaves what came until then, to go on from another time.
-        let piece = match channel.read() {
-            Ok(piece) => piece,
-            Err(error) => return Err(error),
-        };
-        let part = match unpacker.unpack(piece) {
-            Ok(part) if part.is_empty() || part.len() as u64 > left => break Err(Error::Broken("a file of another size than it said")),
-            Ok(part) => part,
-            Err(error) => break Err(error),
-        };
-        if let Err(error) = file.write_all(part) {
-            break Err(error.into());
-        }
-        let more = part.len() as u64;
-        left -= more;
-        if !progress(more) {
-            break Err(Error::Stopped);
-        }
-    };
+        let piece = pieces.recv().map_err(|_| broken_off())?;
+        result = unpacker.unpack(&piece, |part| {
+            let more = part.len() as u64;
+            left = left.checked_sub(more).ok_or(Error::Broken("a file of another size than it said"))?;
+            file.write_all(part)?;
+            if progress(more) { Ok(()) } else { Err(Error::Stopped) }
+        });
+    }
+    // The sender is only told that it's here once it's on the disk for good.
+    let result = result.and_then(|()| Ok(file.sync_all()?));
     drop(file);
     let result = result.and_then(|()| {
         // Takes the name first, empty, so that nothing that's there is ever replaced.

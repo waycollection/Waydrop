@@ -1,7 +1,7 @@
 //! Waydrop on the command line, to try the link between two real devices.
 //!
 //!     try <folder for keys> receive <folder>     waits, for pairing and for files
-//!     try <folder for keys> pair                 with the first device found
+//!     try <folder for keys> pair [name]          with the first device found, or the one of that name
 //!     try <folder for keys> send <file>...       to the first paired device found
 //!
 //! Pairing asks here on both sides. `WAYDROP_ACCEPT=1` accepts by itself: only for tests, where
@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (Some(keys), Some(what)) = (args.next(), args.next()) else { return Err("try <keys> receive|pair|send".into()) };
     let me = Identity::kept_at(&keys.join("me.key"))?;
     let mut paired = Paired::kept_at(&keys.join("paired.json"))?;
-    let (name, kind) = if cfg!(target_os = "android") { ("Phone", Kind::Phone) } else { ("Desktop", Kind::Desktop) };
+    let (name, kind) = if cfg!(target_os = "android") { ("Phone", Kind::Phone) } else { ("Pretend phone", Kind::Phone) };
     let listener = listen(0)?;
     let (heard, hears) = mpsc::channel();
     let device = Device { key: me.key, name: name.into(), kind };
@@ -51,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("waiting as {name}");
             for stream in listener.incoming() {
                 let start = Instant::now();
-                match receive(stream?, &me, &paired, &folder, |_, _, _| true) {
+                match receive(stream?, &me, &paired, &folder, |_, _, _, _| true) {
                     Ok(Received::Files { from, files }) => {
                         let size: u64 = files.iter().filter_map(|file| file.metadata().ok()).map(|about| about.len()).sum();
                         println!("{} files from {}, {:.1} MB/s", files.len(), from.name, size as f64 / 1e6 / start.elapsed().as_secs_f64());
@@ -70,7 +70,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Some("pair") => {
-            let found = find(&|_| true)?;
+            let wanted = args.next().map(|name| name.to_string_lossy().into_owned());
+            let found = find(&|found| wanted.as_ref().is_none_or(|name| *name == found.device.name))?;
             let mut channel = Channel::open(std::net::TcpStream::connect(found.at)?, &me)?;
             let device = pair(&mut channel, name, kind, is_same)?;
             println!("paired with {}", device.name);

@@ -3,14 +3,12 @@
 
 mod android;
 mod icons;
-mod turn;
 
 use android::{Given, Phone};
 use futures::StreamExt;
 use gpui::{ClipboardItem, SharedString, svg};
 use std::{path::PathBuf, rc::Rc, time::Duration};
-use turn::{Turn, Way};
-use waydrop_service::{Device, Event, Id, Key, Kind, Question, Service, Source};
+use waydrop_service::{Device, Event, Id, Key, Kind, Question, Service, Source, Turn, Way, What, label, size};
 use waykit::{ActiveTheme as _, App, ClickEvent, Context, Div, FontWeight, IntoElement, Render, Rgba, Stateful, Theme, Window, WindowOptions, div, prelude::*, px, relative};
 use waykit_android::{AndroidApp, AndroidPlatform, keep_awake};
 
@@ -23,54 +21,21 @@ enum Parcel {
 impl Parcel {
     fn label(&self) -> (SharedString, What) {
         match self {
-            Parcel::Files(files) => label(&files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>()),
+            Parcel::Files(files) => {
+                let (name, what) = label(&files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>());
+                (name.into(), what)
+            }
             Parcel::Text(_) => ("Copied text".into(), What::Text),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum What {
-    Photo,
-    Video,
-    File,
-    Text,
-}
-
-impl What {
-    fn of(name: &str) -> Self {
-        let ending = name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase()).unwrap_or_default();
-        match ending.as_str() {
-            "jpg" | "jpeg" | "png" | "webp" | "gif" | "heic" | "heif" | "avif" | "jxl" | "bmp" | "dng" => What::Photo,
-            "mp4" | "mkv" | "webm" | "mov" | "avi" | "3gp" | "m4v" => What::Video,
-            _ => What::File,
-        }
-    }
-
-    fn icon(self) -> &'static [u8] {
-        match self {
-            What::Photo => icons::PHOTO,
-            What::Video => icons::VIDEO,
-            What::File => icons::FILE,
-            What::Text => icons::CLIPBOARD,
-        }
-    }
-}
-
-/// "Beach.mp4", "3 photos", "5 files".
-fn label(names: &[&str]) -> (SharedString, What) {
-    let what = names.first().map_or(What::File, |name| What::of(name));
-    let is_same = names.iter().all(|name| What::of(name) == what);
-    match names {
-        [name] => (SharedString::from(name.to_string()), what),
-        many => {
-            let kind = match what {
-                What::Photo if is_same => "photos",
-                What::Video if is_same => "videos",
-                _ => "files",
-            };
-            (format!("{} {kind}", many.len()).into(), if is_same { what } else { What::File })
-        }
+fn icon_of(what: What) -> &'static [u8] {
+    match what {
+        What::Photo => icons::PHOTO,
+        What::Video => icons::VIDEO,
+        What::File => icons::FILE,
+        What::Text => icons::CLIPBOARD,
     }
 }
 
@@ -243,9 +208,12 @@ impl Waydrop {
                     self.say(why, cx);
                 }
             }
-            Event::Progress { id, other, incoming, done, total } => match self.moving.iter_mut().find(|moving| moving.id == id) {
+            Event::Progress { id, other, incoming, names, done, total } => match self.moving.iter_mut().find(|moving| moving.id == id) {
                 Some(moving) => (moving.done, moving.total) = (done, total),
-                None => self.moving.push(Moving { id, name: "Files".into(), what: What::File, other, incoming, done, total }),
+                None => {
+                    let (name, what) = label(&names.iter().map(String::as_str).collect::<Vec<_>>());
+                    self.moving.push(Moving { id, name: name.into(), what, other, incoming, done, total });
+                }
             },
             Event::Sent { id, to } => {
                 if let Some(moving) = self.ended(id) {
@@ -258,7 +226,7 @@ impl Waydrop {
                 let names: Vec<_> = files.iter().map(|file| file.file_name().unwrap_or_default().to_string_lossy()).collect();
                 let (name, what) = label(&names.iter().map(|name| name.as_ref()).collect::<Vec<_>>());
                 let then = files.into_iter().next().map_or(Then::Nothing, Then::Open);
-                self.remember(name, what, format!("From {}, in Downloads", from.name), then);
+                self.remember(name.into(), what, format!("From {}, in Downloads", from.name), then);
             }
             Event::Text { from, text } => {
                 self.remember("Copied text".into(), What::Text, format!("From {}", from.name), Then::Copy(text));
@@ -632,7 +600,7 @@ impl Waydrop {
                     .pl(px(14.))
                     .pr(px(10.))
                     .py(px(10.))
-                    .child(tile(moving.what.icon(), 40., theme.accent, theme.on_accent))
+                    .child(tile(icon_of(moving.what), 40., theme.accent, theme.on_accent))
                     .child(
                         div()
                             .flex_1()
@@ -663,7 +631,7 @@ impl Waydrop {
                     .min_h(px(64.))
                     .px(px(14.))
                     .py(px(10.))
-                    .child(tile(past.what.icon(), 40., theme.control, theme.label))
+                    .child(tile(icon_of(past.what), 40., theme.control, theme.label))
                     .child(div().flex_1().min_w_0().child(div().truncate().child(past.name.clone())).child(div().text_size(px(14.)).line_height(px(19.)).text_color(theme.secondary_label).truncate().child(past.about.clone())))
                     .children(action.map(|text| {
                         div().id(("past", at)).flex_none().h(px(44.)).px(px(16.)).rounded(px(22.)).bg(theme.control).active_style(move |style| style.bg(pressed)).flex().items_center().font_weight(FontWeight::MEDIUM).text_size(px(15.)).child(text).on_click(cx.listener(move |this, _, _, cx| {
@@ -686,15 +654,6 @@ impl Waydrop {
         } else {
             div().rounded(px(24.)).rounded_smoothing(1.).bg(theme.raised).children(rows)
         })
-    }
-}
-
-/// "840 KB", "31 MB", "1.4 GB".
-fn size(bytes: u64) -> String {
-    match bytes {
-        0..1_000_000 => format!("{} KB", bytes.div_ceil(1000)),
-        1_000_000..1_000_000_000 => format!("{} MB", bytes / 1_000_000),
-        _ => format!("{:.1} GB", bytes as f64 / 1e9),
     }
 }
 

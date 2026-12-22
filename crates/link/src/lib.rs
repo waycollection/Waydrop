@@ -10,8 +10,9 @@
 //! 2. The receiver says what it has of each already, a part from a connection that broke or the
 //!    whole file, with the hash of it.
 //! 3. The sender answers from where it goes on with each: only where the hash is the same.
-//! 4. Then come all the files, one right after the other with nothing to wait for, in pieces that
-//!    are each compressed if that makes them smaller.
+//! 4. Then come all the files, one right after the other with nothing to wait for, compressed as
+//!    one stream where that makes them smaller. Reading and packing, and unpacking and writing,
+//!    go on beside the network, on threads of their own.
 //! 5. The receiver says that everything is on its disk.
 
 mod channel;

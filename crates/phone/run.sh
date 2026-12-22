@@ -5,9 +5,10 @@ cd "$(dirname "$0")"; root=$(cd ../.. && pwd)
 sdk=${ANDROID_HOME:-$HOME/Android/Sdk}; tools=$sdk/build-tools/unpack-35.0.0/android-15; jar=$sdk/platforms/unpack-android-35/android-35/android.jar
 ndk=$sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin; out=$root/target/apk; waykit=$root/../waykit-phone/android/java
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk/aarch64-linux-android30-clang CC_aarch64_linux_android=$ndk/aarch64-linux-android30-clang CXX_aarch64_linux_android=$ndk/aarch64-linux-android30-clang++ AR_aarch64_linux_android=$ndk/llvm-ar
-nice -n 19 cargo build --release -p waydrop-phone --target aarch64-linux-android -j "${JOBS:-6}"
+export CARGO_TARGET_DIR=$root/target/phone
+nice -n 19 cargo build --release --target aarch64-linux-android -j "${JOBS:-6}"
 mkdir -p "$out/lib/arm64-v8a" "$out/classes"
-cp "$root/target/aarch64-linux-android/release/libwaydrop_phone.so" "$out/lib/arm64-v8a/"
+cp "$CARGO_TARGET_DIR/aarch64-linux-android/release/libwaydrop_phone.so" "$out/lib/arm64-v8a/"
 [ -f "$out/debug.keystore" ] || keytool -genkeypair -keystore "$out/debug.keystore" -storepass android -keypass android -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Waydrop test" 2>/dev/null
 "$tools/aapt2" compile --dir android/res -o "$out/res.zip"
 "$tools/aapt2" link -o "$out/base.apk" --manifest android/AndroidManifest.xml -I "$jar" "$out/res.zip"

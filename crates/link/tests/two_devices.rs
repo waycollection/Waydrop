@@ -43,7 +43,7 @@ fn paired(asking_accepts: bool, asked_accepts: bool) -> (Result<Device, Error>, 
     let at = here(&listener);
     let asked = thread::spawn(move || {
         let mut seen = String::new();
-        let result = match receive(listener.accept().unwrap().0, &desktop, &Paired::default(), &std::env::temp_dir(), |_, _, _| true) {
+        let result = match receive(listener.accept().unwrap().0, &desktop, &Paired::default(), &std::env::temp_dir(), |_, _, _, _| true) {
             Ok(Received::Pairing(mut channel, asked)) => accept_pairing(&mut channel, asked, "Desktop", Kind::Desktop, |number, name| {
                 assert_eq!(name, "Phone");
                 seen = number.into();
@@ -92,7 +92,7 @@ fn someone_in_between_shows_as_different_numbers() {
 
     let number = numbers.clone();
     let asked = thread::spawn(move || {
-        let Ok(Received::Pairing(mut channel, asked)) = receive(desktops.accept().unwrap().0, &desktop, &Paired::default(), &std::env::temp_dir(), |_, _, _| true)
+        let Ok(Received::Pairing(mut channel, asked)) = receive(desktops.accept().unwrap().0, &desktop, &Paired::default(), &std::env::temp_dir(), |_, _, _, _| true)
         else {
             panic!("not a pairing")
         };
@@ -103,7 +103,7 @@ fn someone_in_between_shows_as_different_numbers() {
     });
     let attacker = thread::spawn(move || {
         let own = Identity::new();
-        let Ok(Received::Pairing(mut to_phone, asked)) = receive(attackers.accept().unwrap().0, &own, &Paired::default(), &std::env::temp_dir(), |_, _, _| true)
+        let Ok(Received::Pairing(mut to_phone, asked)) = receive(attackers.accept().unwrap().0, &own, &Paired::default(), &std::env::temp_dir(), |_, _, _, _| true)
         else {
             panic!("not a pairing")
         };
@@ -129,7 +129,7 @@ fn sent(files: &[PathBuf], from: &Side, to: &Side, knows: bool, go_on: bool) -> 
     let at = here(&listener);
     let paired = Paired(if knows { vec![device(from, "Phone")] } else { vec![] });
     thread::scope(|scope| {
-        let got = scope.spawn(|| receive(listener.accept().unwrap().0, &to.me, &paired, &to.folder.join("in"), |_, _, _| true));
+        let got = scope.spawn(|| receive(listener.accept().unwrap().0, &to.me, &paired, &to.folder.join("in"), |_, _, _, _| true));
         let sent = send(open(files), &to.me.key, at, &from.me, |_, _| go_on);
         (sent, got.join().unwrap())
     })
@@ -195,7 +195,7 @@ fn nothing_goes_to_a_device_that_only_took_the_address() {
     let at = here(&listener);
     let paired = Paired(vec![device(&phone, "Phone")]);
     let result = thread::scope(|scope| {
-        scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder.join("in"), |_, _, _| true).is_err());
+        scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder.join("in"), |_, _, _, _| true).is_err());
         send(open(&[file]), &other.key, at, &phone.me, |_, _| true)
     });
     assert!(matches!(result, Err(Error::WrongDevice)), "{result:?}");
@@ -287,13 +287,16 @@ fn noise(length: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
+/// How much is told as sent at once.
+const STEP: u64 = 256 << 10;
+
 /// Sends once more, and gives how much was there before the first byte went.
 fn sent_again(file: &PathBuf, phone: &Side, desktop: &Side) -> (u64, Vec<PathBuf>) {
     let listener = listen(0).unwrap();
     let at = here(&listener);
     let paired = Paired(vec![device(phone, "Phone")]);
     thread::scope(|scope| {
-        let got = scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder.join("in"), |_, _, _| true));
+        let got = scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder.join("in"), |_, _, _, _| true));
         let mut first = None;
         send(open(&[file.clone()]), &desktop.me.key, at, &phone.me, |sent, _| {
             first.get_or_insert(sent);
@@ -301,7 +304,7 @@ fn sent_again(file: &PathBuf, phone: &Side, desktop: &Side) -> (u64, Vec<PathBuf
         })
         .unwrap();
         let Received::Files { files, .. } = got.join().unwrap().unwrap() else { panic!("not files") };
-        (first.unwrap_or(u64::MAX), files)
+        (first.map_or(u64::MAX, |first| first - STEP), files)
     })
 }
 
@@ -312,7 +315,7 @@ fn broken_off(phone: &Side, desktop: &Side, content: &[u8]) -> PathBuf {
     let at = breaks_after(1_500_000, here(&listener));
     let paired = Paired(vec![device(phone, "Phone")]);
     thread::scope(|scope| {
-        let got = scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder.join("in"), |_, _, _| true));
+        let got = scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder.join("in"), |_, _, _, _| true));
         assert!(send(open(&[file.clone()]), &desktop.me.key, at, &phone.me, |_, _| true).is_err());
         assert!(got.join().unwrap().is_err());
     });
@@ -326,7 +329,7 @@ fn a_broken_connection_goes_on_where_it_stopped() {
     let content = noise(4_000_000, 7);
     let file = broken_off(&phone, &desktop, &content);
     let (first, files) = sent_again(&file, &phone, &desktop);
-    assert!(first > 1_300_000 && first < 1_700_000, "went on from {first}");
+    assert!(first > 1_300_000 && first < 1_500_000, "went on from {first}");
     assert!(fs::read(&files[0]).unwrap() == content);
     assert_eq!(inside(&desktop), ["film.mp4"]);
 }
@@ -338,7 +341,7 @@ fn a_file_that_changed_in_between_starts_over() {
     let other = noise(4_000_000, 8);
     fs::write(&file, &other).unwrap();
     let (first, files) = sent_again(&file, &phone, &desktop);
-    assert!(first < 100_000, "went on from {first}");
+    assert_eq!(first, 0, "all of it goes again");
     assert!(fs::read(&files[0]).unwrap() == other);
 }
 
@@ -361,6 +364,7 @@ fn a_file_that_is_there_already_is_not_sent_again() {
 #[test]
 fn text_and_photos_mixed_arrive_whole() {
     let (phone, desktop) = (side("mixed-phone"), side("mixed-desktop"));
+    // Longer than a step at its end, too.
     let mut content = "The same words again and again. ".repeat(20_000).into_bytes();
     content.extend(noise(900_000, 5));
     content.extend("and words once more ".repeat(30_000).into_bytes());
@@ -378,9 +382,35 @@ fn copied_text_arrives() {
     let paired = Paired(vec![device(&phone, "Phone")]);
     let long = "\"نسخ\"\n\u{1}".repeat(40_000);
     thread::scope(|scope| {
-        let got = scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder, |_, _, _| true));
+        let got = scope.spawn(|| receive(listener.accept().unwrap().0, &desktop.me, &paired, &desktop.folder, |_, _, _, _| true));
         send_text(&long, &desktop.me.key, at, &phone.me).unwrap();
         let Received::Text { text, .. } = got.join().unwrap().unwrap() else { panic!("not text") };
         assert!(text == long);
     });
+}
+
+/// Files that refer to each other, empty ones, and ones that don't compress, all in one go.
+#[test]
+fn many_small_files_arrive_whole() {
+    let (phone, desktop) = (side("many-phone"), side("many-desktop"));
+    let files: Vec<_> = (0..300usize)
+        .map(|at| {
+            let path = phone.folder.join(format!("{at:03}.txt"));
+            let content = match at % 4 {
+                0 => format!("file {at}: ").repeat(at * 7).into_bytes(),
+                1 => noise(at * 40, at as u64 + 1),
+                2 => Vec::new(),
+                _ => vec![at as u8; at],
+            };
+            fs::write(&path, content).unwrap();
+            path
+        })
+        .collect();
+    let (result, got) = sent(&files, &phone, &desktop, true, true);
+    result.unwrap();
+    let Received::Files { files: got, .. } = got.unwrap() else { panic!("not files") };
+    assert_eq!(got.len(), files.len());
+    for (sent, got) in files.iter().zip(&got) {
+        assert!(fs::read(sent).unwrap() == fs::read(got).unwrap(), "{sent:?}");
+    }
 }

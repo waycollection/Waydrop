@@ -5,7 +5,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::io::{Read, Write};
 
 const NOISE: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
-const PROLOGUE: &[u8] = b"waydrop 2";
+const PROLOGUE: &[u8] = b"waydrop 3";
 /// The most Noise puts in one message, and how much of it is its own.
 const MESSAGE: usize = 65535;
 const TAG: usize = 16;
@@ -52,7 +52,8 @@ impl<S: Read + Write> Channel<S> {
                 write_frame(&mut stream, &mut sealed, length)?;
             } else {
                 let length = read_frame(&mut stream, &mut sealed)?;
-                noise.read_message(&sealed[..length], &mut opened)?;
+                // The first thing that fails between versions that don't know each other.
+                noise.read_message(&sealed[..length], &mut opened).map_err(|_| Error::Broken("is Waydrop up to date on both?"))?;
             }
         }
         let peer = noise.get_remote_static().and_then(|key| key.try_into().ok()).ok_or(Error::Broken("it has no key"))?;

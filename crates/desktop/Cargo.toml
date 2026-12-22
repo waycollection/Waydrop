@@ -1,0 +1,15 @@
+[package]
+name = "waydrop"
+description = "Sends files between your phone and your computer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures = "0.3"
+waydrop-service = { path = "../service" }
+# Without waykit's own font: Waydrop uses the system's SF Pro, as Wayplorer does.
+waykit = { path = "../../../waykit", default-features = false }
+# Notifications, and asking the file manager to show a file.
+zbus = "5"

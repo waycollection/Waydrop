@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Waydrop
+GenericName=File Sharing
+Comment=Send files between your phone and your computer
+Keywords=phone;send;share;transfer;airdrop;
+Exec=waydrop
+Icon=waydrop
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+StartupWMClass=waydrop
+StartupNotify=true

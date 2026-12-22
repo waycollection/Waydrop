@@ -1,10 +1,10 @@
 [package]
 name = "waydrop-phone"
 description = "Waydrop on Android"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-publish.workspace = true
+version = "0.0.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
 
 [lib]
 crate-type = ["cdylib"]
@@ -18,3 +18,19 @@ waydrop-service = { path = "../service" }
 waykit = { path = "../../../waykit-phone/waykit-copy", default-features = false }
 gpui = { path = "../../../waykit-phone/waykit-copy/engine/crates/gpui", package = "gpui-ce" }
 waykit-android = { path = "../../../waykit-phone/android" }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# The encryption is far too slow without.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Without Vulkan's debugging: phones say they have it, and don't.
+[profile.dev.package.wgpu-types]
+opt-level = 2
+debug-assertions = false

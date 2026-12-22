@@ -18,6 +18,7 @@ import android.provider.Settings;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
+import io.github.waykit.android.Splash;
 import io.github.waykit.android.WaykitActivity;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -39,6 +40,29 @@ public final class Main extends WaykitActivity {
 
     private static final int PICKED = 1;
     private WifiManager.MulticastLock hears;
+
+    /** The connect page if nothing is paired yet, and home otherwise, as src/lib.rs has them. */
+    @Override protected Splash.Page splash() {
+        boolean isPaired;
+        try {
+            isPaired = new String(java.nio.file.Files.readAllBytes(new File(getFilesDir(), "paired.json").toPath())).contains("key");
+        } catch (IOException error) {
+            isPaired = false;
+        }
+        int raised = 0xff1c1c1e, control = 0xff2c2c2e, label = 0xffffffff, second = 0xb3ebebf5;
+        if (!isPaired) {
+            return pen -> pen.text("Connect", 16, 52, 40, 32, true, label);
+        }
+        return pen -> {
+            float width = pen.width - 32, third = (width - 20) / 3;
+            pen.text("Waydrop", 20, 54, 40, 32, true, label);
+            pen.box(pen.width - 64, 52, 44, 44, 22, control);
+            pen.box(16, 110, width, 92, 30, raised);
+            pen.box(32, 126, 60, 60, 19, 0xff3a3a3c);
+            for (int at = 0; at < 3; at++) pen.box(16 + at * (third + 10), 216, third, 100, 28, raised);
+            pen.text("Recent", 20, 340, 26, 20, true, label);
+        };
+    }
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);

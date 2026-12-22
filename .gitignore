@@ -1,0 +1,8 @@
+/target
+# Never in the repository: videos and other test media, private notes.
+*.mp4
+*.mkv
+*.webm
+*.mov
+/test-media/
+/private/

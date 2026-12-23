@@ -434,7 +434,11 @@ impl Waydrop {
             .text_center()
             .gap(px(18.))
             .px(px(20.))
-            .child(tile(kind_icon(target.kind), 104., if is_near { theme.accent } else { theme.control_hover }, theme.on_accent))
+            .child(if is_near {
+                tile(kind_icon(target.kind), 104., theme.accent, theme.on_accent)
+            } else {
+                tile(kind_icon(target.kind), 104., theme.control_hover, theme.label)
+            })
             .child(
                 div()
                     .max_w_full()

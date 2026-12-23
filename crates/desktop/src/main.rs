@@ -27,7 +27,7 @@ fn main() {
         }
     };
     application().run(move |cx: &mut App| {
-        Theme::black().apply(cx);
+        Theme::follow_settings(Theme::black(), cx);
         cx.text_system().set_default_family(Some(fonts::TEXT.into()));
         let bounds = Bounds::centered(None, size(px(960.), px(620.)), cx);
         cx.open_window(

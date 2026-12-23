@@ -27,6 +27,18 @@ cd Waydrop
 What the phone's side needs (Rust's Android target, a JDK, and parts of Android's SDK) is at the top
 of [waykit/android/apk.sh](https://github.com/waycollection/waykit/blob/main/android/apk.sh).
 
+## Colors
+
+The computer's app is black. To change that, make `~/.config/waykit/theme.toml`:
+
+```toml
+theme = "gtk"        # or "qt", "black", "gray", "white"
+accent = "#5fe3d6"   # optional
+```
+
+Wayemail, Wayplorer, Wayview and Waydrop all use it, and open windows change with it. What else can
+be in it is in [waykit's README](https://github.com/waycollection/waykit#colors).
+
 ## What's in it
 
 - `crates/link`: finds the other device, pairs with it, and sends files.

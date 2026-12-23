@@ -9,17 +9,20 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
-# Waykit for Android isn't in waykit yet.
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
 futures = "0.3"
 log = "0.4"
 waydrop-service = { path = "../service" }
-waykit = { path = "../../../waykit-phone/waykit-copy", default-features = false }
-gpui = { path = "../../../waykit-phone/waykit-copy/engine/crates/gpui", package = "gpui-ce" }
-waykit-android = { path = "../../../waykit-phone/android" }
+waykit = { path = "../../../waykit", default-features = false }
+gpui = { path = "../../../waykit/engine/crates/gpui", package = "gpui-ce" }
+waykit-android = { path = "../../../waykit/android" }
 
 [workspace]
+
+# Keeps framebuffers from frame to frame, which phones are slow to make.
+[patch.crates-io]
+wgpu-hal = { path = "../../../waykit/engine/vendor/wgpu-hal" }
 
 [profile.release]
 opt-level = 3

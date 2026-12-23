@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/link", "crates/service", "crates/desktop"]
-# The phone's app needs a waykit of its own until Android is in waykit: crates/phone/run.sh.
+# The phone's app is a workspace of its own, for Android: crates/phone/run.sh.
 exclude = ["crates/phone"]
 
 [workspace.package]
